@@ -16,6 +16,8 @@ ALGS = ("RS256", "ES256", "PS256")
 AMR = ("pwd", "mfa", "hwk", "swk")
 MAX_ISS = 2
 MAX_AUD = 3
+MAX_ALGS = 3
+MAX_AMR = 3
 MAX_SKEW = 120
 MAX_AGE_LOW = 60
 MAX_AGE_HIGH = 3600
@@ -117,11 +119,11 @@ def compile_rp(document):
             _fail()
         issuers.append(text)
     algs = []
-    for item in _items(raw["algs"], 1, len(ALGS)):
+    for item in _items(raw["algs"], 1, MAX_ALGS):
         if item not in ALGS or item in algs:
             _fail()
         algs.append(item)
-    skew = _int(raw["skew"], 0, MAX_SKEW + 1)
+    skew = _int(raw["skew"], 0, MAX_SKEW)
     age = _int(raw["max_age"], MAX_AGE_LOW, MAX_AGE_HIGH)
     if not isinstance(raw["require_nonce"], bool):
         _fail()
@@ -144,10 +146,10 @@ def read_header(parsed, token):
         return parsed
     envelope = _object(token, ("header", "claims"))
     head = _exact(envelope["header"], ("alg", "typ", "kid"))
-    if head["typ"].upper() != "JWT":
+    if head["typ"] != "JWT":
         return _skip("header", "typ")
     alg = _text(head["alg"], 8)
-    if alg not in ALGS:
+    if alg not in parsed["algs"]:
         return _skip("header", "alg")
     kid = _text(head["kid"], 40, 4)
     if KID.match(kid) is None:
@@ -179,15 +181,21 @@ def check_claims(headed, claims):
         audiences = [_text(item, 96) for item in _items(cl["aud"], 1, MAX_AUD)]
         if len(set(audiences)) != len(audiences):
             _fail()
-    if audiences[0] != headed["client_id"]:
+    if headed["client_id"] not in audiences:
         return _skip("claims", "aud")
     azp = cl.get("azp")
-    if azp is not None:
-        text = _text(azp, 32)
-        if text.lower() != headed["client_id"].lower():
+    if len(audiences) > 1:
+        if azp is None:
             return _skip("claims", "azp")
-    elif len(audiences) > 2:
-        return _skip("claims", "azp")
+        azp_text = _text(azp, 32)
+        if azp_text != headed["client_id"]:
+            return _skip("claims", "azp")
+    elif azp is not None:
+        azp_text = _text(azp, 32)
+        if azp_text != headed["client_id"]:
+            return _skip("claims", "azp")
+    else:
+        azp_text = None
     subject = _text(cl["sub"], 64)
     if SUB.match(subject) is None:
         _fail()
@@ -205,7 +213,7 @@ def check_claims(headed, claims):
             "stages": list(STAGES[:3]),
             "iss": iss,
             "audiences": audiences,
-            "azp": azp,
+            "azp": azp_text,
             "sub": subject,
             "exp": exp,
             "nbf": nbf,
@@ -222,11 +230,11 @@ def check_temporal(claimed, now):
         return claimed
     stamp = _int(now, 0, 2 ** 31)
     skew = claimed["skew"]
-    if stamp > claimed["exp"] + skew:
+    if stamp >= claimed["exp"] + skew:
         return _skip("temporal", "expired")
-    if stamp < claimed["nbf"]:
+    if stamp + skew < claimed["nbf"]:
         return _skip("temporal", "not_yet")
-    if stamp - claimed["iat"] > claimed["max_age"] + skew:
+    if claimed["iat"] < stamp - claimed["max_age"] - skew:
         return _skip("temporal", "age")
     if claimed["iat"] > stamp + skew:
         return _skip("temporal", "age")
@@ -262,13 +270,13 @@ def check_nonce(timed, expected, used):
     text = _text(presented, 64, 16)
     if NONCE.match(text) is None:
         _fail()
-    if text.lower() != want.lower():
+    if text != want:
         return _skip("nonce", "mismatch")
     entries = _items(used, 0, 64)
     spent = []
     for item in entries:
         spent.append(_text(item, 64, 16))
-    if spent and spent[-1] == text:
+    if text in spent:
         return _skip("nonce", "replay")
     state = dict(timed)
     state.update(
@@ -296,10 +304,10 @@ def finish_login(fresh, session):
     auth_time = _int(sess["auth_time"], 0, 2 ** 31)
     if auth_time > fresh["stamp"]:
         return _skip("finish", "auth_time")
-    if fresh["stamp"] - auth_time > fresh["max_age"] + fresh["skew"]:
+    if auth_time < fresh["stamp"] - fresh["max_age"] - fresh["skew"]:
         return _skip("finish", "auth_time")
     methods = []
-    for item in _items(sess["amr"], 1, len(AMR)):
+    for item in _items(sess["amr"], 1, MAX_AMR):
         if item not in AMR or item in methods:
             _fail()
         methods.append(item)
